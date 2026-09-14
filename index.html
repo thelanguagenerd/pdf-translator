@@ -235,12 +235,12 @@
 
     <p class="subtitle">
       Zieh eine PDF hierher, wähle die Zielsprache und gib optional deinen OpenAI-API-Key ein.
-      Formeln und Gleichungen werden möglichst unverändert übernommen.
+      Ohne API-Key wird die PDF nur neu gesetzt, nicht übersetzt.
     </p>
 
     <div id="dropzone" class="dropzone">
       <strong>PDF hier ablegen oder klicken</strong>
-      <div class="hint">Maximal eine Datei, Quelle wird als Englisch interpretiert.</div>
+      <div class="hint">Eine PDF bis 20 MiB; die Quellsprache wird automatisch erkannt.</div>
       <input type="file" id="fileInput" accept="application/pdf" />
     </div>
 
@@ -347,7 +347,15 @@
       }
 
       const apiKey = apiKeyInput.value.trim();
-      const useOpenAI = useOpenAICheckbox.checked && apiKey.length > 0;
+      const useOpenAI = useOpenAICheckbox.checked;
+      if (useOpenAI && !apiKey) {
+        alert("Bitte einen API-Key für die Übersetzung eingeben.");
+        return;
+      }
+      if (selectedFile.size > 20 * 1024 * 1024) {
+        alert("Die PDF darf höchstens 20 MiB groß sein.");
+        return;
+      }
       const targetLanguage = targetLanguageSelect.value;
 
       const formData = new FormData();
@@ -374,25 +382,30 @@
         }
 
         const data = await response.json();
-        console.log("Upload response:", data);
-
-        if (!data.job_id) {
-          statusEl.textContent = "Job-ID fehlt in der Antwort.";
-          return;
+        if (!data.job || !data.job.job_id) {
+          throw new Error("Job-ID fehlt in der Antwort.");
         }
-
-        statusEl.textContent =
-          "Job gestartet.\nID: " +
-          data.job_id +
-          "\nStatus: " +
-          (data.status || "unbekannt") +
-          "\n\nSobald die Verarbeitung fertig ist, kannst du den Download-Link verwenden.";
-
-        const downloadUrl = API_BASE + "/download/" + encodeURIComponent(data.job_id);
-        downloadEl.innerHTML =
-          '<a href="' +
-          downloadUrl +
-          '" target="_blank" rel="noopener noreferrer">Übersetzte PDF herunterladen</a>';
+        let job = data.job;
+        const statusUrl = API_BASE + "/job/" + encodeURIComponent(job.job_id);
+        while (true) {
+          statusEl.textContent = `${job.progress}% · ${job.message || job.status}`;
+          if (job.status === "error") {
+            throw new Error(job.message || "Verarbeitung fehlgeschlagen.");
+          }
+          if (job.status === "done") break;
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          const statusResponse = await fetch(statusUrl);
+          if (!statusResponse.ok) {
+            throw new Error("Job-Status konnte nicht geladen werden.");
+          }
+          job = await statusResponse.json();
+        }
+        const link = document.createElement("a");
+        link.href = statusUrl + "/pdf";
+        link.textContent = useOpenAI ? "Übersetzte PDF herunterladen" : "Neu gesetzte PDF herunterladen";
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        downloadEl.appendChild(link);
       } catch (err) {
         console.error(err);
         statusEl.textContent = "Fehler: " + (err.message || err);

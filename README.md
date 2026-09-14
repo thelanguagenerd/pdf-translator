@@ -1,70 +1,80 @@
-# pdf-translator
-english scientific PDF to LaTeX and back to PDF translator
+# PDF Translator
 
+A local FastAPI app that extracts PDF text, optionally translates it with OpenAI,
+and rebuilds it as a LaTeX PDF. Python 3.10+ is required.
 
-## Automated Document Translation and Layout Preservation Framework for Scientific Literature
+## Setup
 
-### I. Introduction
+Windows PowerShell, from this repository:
 
-This document details the architecture and methodology of an automated framework designed for the **robust translation of scientific documents** (specifically PDFs) while preserving their original structural and mathematical formatting. The core challenge addressed is the translation of complex, multi-modal content (text, equations, tables, figures) into a target language while generating a final document with a layout suitable for academic dissemination. The proposed solution employs an asynchronous **microservice architecture** utilizing Large Language Models (LLMs) for high-quality translation and the $\mathbf{\LaTeX}$ typesetting system for precise output reconstruction.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
 
-***
+Alternatively, `windows_installation.ps1` performs the first two steps.
+On Linux/macOS run `bash linux_MacOS_Installation.sh`, then:
 
-### II. System Architecture and Methodology
+```sh
+.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
 
-The framework operates via a multi-stage pipeline, managed asynchronously to ensure system responsiveness. The process is orchestrated through a RESTful API and managed by dedicated job-handling modules.
+Open http://127.0.0.1:8000. The server serves the web interface; do not open
+`index.html` directly or serve it on a different port.
 
-#### A. Job Management and State Tracking
+PDF generation also requires a TeX distribution with `pdflatex` on PATH:
+MiKTeX or TeX Live on Windows, TeX Live on Linux, or MacTeX on macOS. Install it
+separately using your platform's supported installation procedure. The setup
+scripts install Python dependencies only and do not change system settings.
+Required LaTeX packages include lmodern, amsmath, amssymb, geometry, babel (and
+the chosen language), graphicx, booktabs, float, and caption. Japanese/Chinese
+also require CJKutf8 and the min/gbsn fonts, respectively.
 
-The system utilizes an in-memory job registry (`jobs.py`) to manage the lifecycle of each translation request.
+## Usage and API
 
-| Component | Function | Data Structure |
-| :--- | :--- | :--- |
-| **API Endpoint** (`/upload`) | Initiates the job, saves the original PDF, and starts an **asynchronous thread** (`start_job_thread`). | `JobInfo` (via `models.py`) |
-| **State Enumeration** | Tracks progress through defined states. | `JobStatus` (queued, analyzing, translating, latex\_build, done, error) |
-| **Status Update** | Provides granular progress and status messages to the client. | `progress` (0-100), `message` |
+Choose a PDF up to 20 MiB and a target language. Translation requires checking
+the translation option and providing an OpenAI API key. Extracted text is sent
+to OpenAI using the existing gpt-4.1 model. Without translation enabled, the
+app only rebuilds the source text; it does not translate it.
 
-**Data Model:** The primary unit of content is the **Block** (`models.py`), defined by:
-* `page`: The page number of origin.
-* `content`: The extracted source text.
-* `translated_latex`: The translated and $\LaTeX$-ready text.
-* `element_type`: Categorizes the block for layout reconstruction (e.g., **text**, **figure\_caption**, **table\_content**, **image\_placeholder**).
-* `bbox`: Bounding Box (x0, y0, x1, y1) for layout-aware processing.
+- `POST /upload`: multipart fields `pdf`, `target_language`, `use_openai`,
+  `openai_api_key`; returns `{ "job": { "job_id": "...", ... } }`.
+- `GET /job/{job_id}`: status and progress.
+- `GET /job/{job_id}/pdf`: output, available only for completed jobs.
 
-#### B. Structural Analysis (PDF Pre-processing)
+## Tests
 
-The structural analysis (`pdf_processing.py`) is designed to decompose the source PDF into a sequence of meaningful `Block` objects, enabling targeted translation and preservation of document flow.
+Activate your virtual environment and run:
 
-1.  **Text and Word Extraction:** The PDF is parsed (conceptually via a library like `pdfplumber` or `PDFMiner.six`) to extract text and associated **Bounding Boxes (BBox)** for each word.
-2.  **Block Aggregation:** Adjacent words are aggregated into `Block` objects based on heuristic tolerances, specifically **vertical gaps** ($> 1.5$ units) and minimal **horizontal displacement** ($\pm 10$ units) to maintain column and paragraph integrity.
-3.  **Element Classification:** Each generated block is assigned an `element_type` based on its content or contextual cues (e.g., detecting text blocks that reference figures to insert an `image_placeholder` block).
-4.  **Language Detection:** A lightweight language detection utility (`langdetect`) is applied to a text sample to determine the **source language** for the translation prompt.
+```sh
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+node --test tests/frontend.test.cjs
+```
 
-#### C. Machine Translation
+The tests use fake OpenAI responses and compiler processes, so they need no API
+key or TeX installation. They do not verify real translation quality or rendered
+PDF layout. Node.js is needed only for the frontend tests.
+If your execution environment blocks Node's child-process test isolation, use
+`node --test --test-isolation=none tests/frontend.test.cjs` with a current Node.js.
 
-The system utilizes an external LLM (specified as **OpenAI GPT-4.1**) acting as a **professional scientific translator**.
+## Limitations
 
-1.  **Prompt Engineering:** A highly structured prompt is used to enforce translation constraints, emphasizing:
-    * **Strict preservation of $\mathbf{\LaTeX}$ math environments** (e.g., inline `$…$`, $\backslash(…\backslash)$, $\backslash[…\backslash]$, and `equation` environments).
-    * Maintenance of all document hierarchy (headings, sections, paragraphs, formatting).
-    * Fluency in the target scientific language.
-2.  **Execution:** The raw block content is passed to the LLM. The resulting translated text is stored in the `translated_latex` field of a new `Block` instance.
+- Text extraction uses PyPDF2 and paragraph heuristics. OCR, original figures,
+  reliable table reconstruction, multi-column reading order, and exact layout
+  preservation are not implemented. Image references can create placeholders.
+- Raw PDF text is escaped for LaTeX. Model output is expected to be a LaTeX
+  fragment; unsupported characters or invalid model output can still fail compilation.
+- Jobs live in memory. Restarting the server loses job status; use one server
+  worker. Uploads, LaTeX sources, and outputs remain in `data/jobs/` until removed.
+- This is a local, trusted-input tool, not a public or multi-user service. It has
+  no authentication, durable queue, total upload-storage quota, or concurrency
+  limit. The upload limit is checked after multipart parsing; it is not an
+  ingress request-size limit. Keep it bound to 127.0.0.1.
+- The compiler uses a timeout, disables shell escape, and requests restricted
+  file access. These settings are not an OS sandbox; do not process untrusted
+  documents without additional isolation.
 
-#### D. $\mathbf{\LaTeX}$ Output Generation and Compilation
-
-The final document assembly is handled by the $\LaTeX$ compilation module (`latex_build.py`).
-
-1.  **Source Generation:** The `render_latex` function constructs the `main.tex` source file.
-    * A standard scientific document class is utilized (`\documentclass{article}`).
-    * The `babel` package is configured for proper hyphenation and localization based on the `target_language`.
-    * The translated $\mathbf{Block}$ content is iterated over and formatted according to its `element_type`:
-        * **Text:** Followed by two newlines (`\n\n`) to create a new paragraph.
-        * **Captions/Tables/Placeholders:** Wrapped in appropriate $\mathbf{\LaTeX}$ environments (e.g., `\begin{table}`, `\begin{figure}`, or inserted directly if a pre-formatted placeholder).
-2.  **Robust Compilation:** The $\mathbf{\LaTeX}$ source is compiled using `pdflatex` in a non-stop mode. The compilation is executed **twice** to ensure resolution of cross-references, table of contents, and bibliography citations.
-3.  **Error Handling:** The system explicitly checks the exit code of `pdflatex`. If compilation fails, the main error message (starting with `!`) is extracted from the generated `.log` file and relayed as the job failure reason.
-
-***
-
-### III. Conclusion
-
-This framework establishes a reliable, multi-stage process for high-fidelity translation of scientific PDFs. By separating the document into semantically and structurally distinct blocks, leveraging the linguistic and contextual power of modern LLMs, and utilizing the robust typesetting capabilities of $\mathbf{\LaTeX}$, the system minimizes layout degradation and maximizes the academic utility of the translated output.
+The repository's LICENSE is CC0-1.0. The existing interface footer contains
+conflicting non-commercial wording; the maintainer should resolve that wording.
