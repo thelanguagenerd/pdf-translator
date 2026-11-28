@@ -182,11 +182,16 @@ class TranslationTests(unittest.TestCase):
     def test_unsupported_unicode_is_replaced(self):
         source = latex_build.render_latex(
             'job', [Block(page=1, content='o\ufb03ce \u03b1 \u2265 x\u2082 a\u200bb\x0c')], target_language='en')
-        self.assertIn(r'office \ensuremath{\alpha} \ensuremath{\geq} x\ensuremath{_2} ab', source)
+        self.assertIn(r'office \ensuremath{\alpha} \ensuremath{\geq} x\ensuremath{_{2}} ab', source)
         translated = latex_build.render_latex(
             'job', [Block(page=1, translated_latex='$x_1$ \u03b2')], target_language='es')
         self.assertIn(r'$x_1$ \ensuremath{\beta}', translated)
         self.assertIn('es-noquoting', translated)
+
+    def test_script_digit_runs_and_math_letters_keep_their_meaning(self):
+        converted = latex_build._replace_unsupported_unicode('$x\u00b2\u00b9 + a\u2081\u2082$ \U0001d42f = v')
+        self.assertEqual(
+            converted, r'$x\ensuremath{^{21}} + a\ensuremath{_{12}}$ \ensuremath{\mathbf{v}} = v')
 
     def test_caption_keeps_its_own_label(self):
         source = latex_build.render_latex(

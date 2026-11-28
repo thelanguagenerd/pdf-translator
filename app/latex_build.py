@@ -51,8 +51,6 @@ _MATH_NAMES = {
 # in both text and math mode.
 _UNICODE_REPLACEMENTS = {
     **{char: rf"\ensuremath{{\{name}}}" for char, name in _MATH_NAMES.items()},
-    **{char: rf"\ensuremath{{_{digit}}}" for digit, char in enumerate("₀₁₂₃₄₅₆₇₈₉")},
-    **{char: rf"\ensuremath{{^{digit}}}" for digit, char in enumerate("⁰¹²³⁴⁵⁶⁷⁸⁹")},
     "−": r"\ensuremath{-}",
     "′": r"\ensuremath{'}",
     "″": r"\ensuremath{''}",
@@ -60,22 +58,65 @@ _UNICODE_REPLACEMENTS = {
 }
 
 
+_SUBSCRIPT_DIGITS = {char: str(digit) for digit, char in enumerate("₀₁₂₃₄₅₆₇₈₉")}
+_SUPERSCRIPT_DIGITS = {char: str(digit) for digit, char in enumerate("⁰¹²³⁴⁵⁶⁷⁸⁹")}
+
+# Styles of the Mathematical Alphanumeric Symbols block, by Unicode name.
+_MATH_STYLES = (
+    ("BOLD", "mathbf"),
+    ("DOUBLE-STRUCK", "mathbb"),
+    ("FRAKTUR", "mathfrak"),
+    ("SCRIPT", "mathcal"),
+    ("SANS-SERIF", "mathsf"),
+    ("MONOSPACE", "mathtt"),
+)
+
+
+def _math_alphanumeric(char: str) -> str:
+    """Keep the style of characters such as a bold math "v"."""
+    base = unicodedata.normalize("NFKC", char)
+    if base in _MATH_NAMES:
+        return rf"\ensuremath{{\{_MATH_NAMES[base]}}}"
+    if not base.isascii():
+        return base
+    name = unicodedata.name(char, "")
+    for keyword, command in _MATH_STYLES:
+        if keyword in name and (base.isupper() or command not in ("mathbb", "mathcal")):
+            return rf"\ensuremath{{\{command}{{{base}}}}}"
+    return rf"\ensuremath{{{base}}}" if base.isalpha() else base
+
+
 def _replace_unsupported_unicode(text: str) -> str:
     parts: list[str] = []
-    for char in text:
-        if char in _UNICODE_REPLACEMENTS:
-            parts.append(_UNICODE_REPLACEMENTS[char])
-            continue
-        category = unicodedata.category(char)
-        if category == "Zs" and char != "\xa0":
-            parts.append(" ")
-        elif category in ("Cc", "Cf") and char not in "\n\t":
-            continue
-        elif category in ("Ll", "Lu") and ord(char) >= 0xFB00:
-            # Ligatures such as "ﬁ" and other presentation forms.
-            parts.append(unicodedata.normalize("NFKC", char))
+    idx = 0
+    while idx < len(text):
+        char = text[idx]
+        idx += 1
+        # A run of digits is one script; separate ones clash in math mode.
+        for digits, operator in ((_SUBSCRIPT_DIGITS, "_"), (_SUPERSCRIPT_DIGITS, "^")):
+            if char in digits:
+                run = digits[char]
+                while idx < len(text) and text[idx] in digits:
+                    run += digits[text[idx]]
+                    idx += 1
+                parts.append(rf"\ensuremath{{{operator}{{{run}}}}}")
+                break
         else:
-            parts.append(char)
+            if char in _UNICODE_REPLACEMENTS:
+                parts.append(_UNICODE_REPLACEMENTS[char])
+                continue
+            category = unicodedata.category(char)
+            if category == "Zs" and char != "\xa0":
+                parts.append(" ")
+            elif category in ("Cc", "Cf") and char not in "\n\t":
+                continue
+            elif 0x1D400 <= ord(char) <= 0x1D7FF:
+                parts.append(_math_alphanumeric(char))
+            elif category in ("Ll", "Lu") and ord(char) >= 0xFB00:
+                # Ligatures such as "ﬁ" and other presentation forms.
+                parts.append(unicodedata.normalize("NFKC", char))
+            else:
+                parts.append(char)
     return "".join(parts)
 
 
