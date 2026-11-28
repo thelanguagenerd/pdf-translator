@@ -35,7 +35,7 @@ function setup(replies) {
       calls.push({ url, options });
       const response = replies.shift();
       assert.ok(response, 'Unexpected request');
-      return { ok: response.ok !== false, json: async () => response.body, text: async () => 'failed' };
+      return { ok: response.ok !== false, json: async () => response.body, text: async () => response.text ?? 'failed' };
     },
   });
   vm.runInContext(script, context);
@@ -92,4 +92,11 @@ test('malformed upload response is reported', async () => {
   await ui.run();
   assert.match(ui.elements.get('status').textContent, /Job-ID fehlt/);
   assert.equal(ui.elements.get('download').children.length, 0);
+});
+
+test('server error detail is shown without the JSON wrapper', async () => {
+  const ui = setup([{ ok: false, text: '{"detail":"Unsupported target language."}' }]);
+  await ui.run();
+  assert.equal(ui.elements.get('status').textContent, 'Fehler: Serverfehler: Unsupported target language.');
+  assert.equal(ui.elements.get('uploadBtn').disabled, false);
 });

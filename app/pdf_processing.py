@@ -5,96 +5,138 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .models import Block
+from langdetect import DetectorFactory, detect
+from PyPDF2 import PdfReader
+
+from .models import LANGUAGES, Block
 
 logger = logging.getLogger("pdf_translator.pdf_processing")
 
+# langdetect is randomised by default; make the detected language repeatable.
+DetectorFactory.seed = 0
+
+OPENAI_MODEL = "gpt-4.1"
+
+_PLACEHOLDER_TOKEN = "___INLINE_GRAPHIC_PLACEHOLDER___"
+_LATEX_PLACEHOLDER = (
+    r"\centering\framebox[0.9\linewidth][c]{\huge[GRAPHIC / PLOT POSITION]}\par\vspace{1em}"
+)
+_REFERENCE_PATTERNS = [
+    re.compile(
+        r"(siehe|see|refer\s+to|in)\s+(Fig\.|Figure|Abb\.|Abbildung|Plot|Diagramm|Graph)\s+\d+",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(\[graphics\]|\[image\]|\(plot\))", re.IGNORECASE),
+]
+_CODE_FENCE = re.compile(r"\A\s*```[a-zA-Z]*\n(.*?)\n?```\s*\Z", re.DOTALL)
+
+
+def _element_type(content: str) -> str:
+    lowered = content.lower()
+    if lowered.startswith(("figure", "fig.")):
+        return "figure_caption"
+    if lowered.startswith("table") or content.count("\t") > 2:
+        return "table_content"
+    return "text"
+
+
+def _detect_language(blocks: List[Block]) -> str:
+    sample = "\n".join(block.content or "" for block in blocks[:3])
+    if not sample.strip():
+        return "en"
+    try:
+        return detect(sample)
+    except Exception:
+        return "en"
+
 
 def analyze_pdf(pdf_path: Path) -> Tuple[List[Block], str]:
-    try:
-        from PyPDF2 import PdfReader  # type: ignore
-    except Exception as exc:
-        raise RuntimeError(
-            "PyPDF2 is required for PDF parsing. Install with `pip install PyPDF2`."
-        ) from exc
-
+    """Split the PDF text into blocks and detect its language."""
     logger.info("analyze_pdf: reading %s", pdf_path)
     reader = PdfReader(str(pdf_path))
     blocks: List[Block] = []
 
-    PLACEHOLDER_TOKEN = "___INLINE_GRAPHIC_PLACEHOLDER___"
-    reference_patterns = [
-        r"(siehe|see|refer\s+to|in)\s+(Fig\.|Figure|Abb\.|Abbildung|Plot|Diagramm|Graph)\s+\d+",
-        r"(\[graphics\]|\[image\]|\(plot\))",
-    ]
-    LATEX_PLACEHOLDER = (
-        r"\centering\framebox[0.9\linewidth][c]{\huge[GRAPHIC / PLOT POSITION]}\par\vspace{1em}"
-    )
-
-    for i, page in enumerate(reader.pages):
+    for page_number, page in enumerate(reader.pages, start=1):
         text = page.extract_text() or ""
+        # Mark the spot before each figure reference so a placeholder box is drawn there.
+        for pattern in _REFERENCE_PATTERNS:
+            text = pattern.sub(lambda m: f"\n\n{_PLACEHOLDER_TOKEN}\n\n{m.group(0)}", text)
 
-        processed_text = text
-        for pattern in reference_patterns:
-            processed_text = re.sub(
-                pattern,
-                lambda m: f"\n\n{PLACEHOLDER_TOKEN}\n\n{m.group(0)}",
-                processed_text,
-                flags=re.IGNORECASE,
-            )
-
-        page_blocks = processed_text.split("\n\n")
-
-        for content in page_blocks:
-            content = content.strip()
-            content = content.replace("\u2500", "")
-
+        for content in text.split("\n\n"):
+            content = content.replace("\u2500", "").strip()
             if not content:
                 continue
+            if content == _PLACEHOLDER_TOKEN:
+                block = Block(page=page_number, content=_LATEX_PLACEHOLDER,
+                              element_type="image_placeholder")
+            else:
+                block = Block(page=page_number, content=content,
+                              element_type=_element_type(content))
+            blocks.append(block)
 
-            element_type = "text"
-
-            if content == PLACEHOLDER_TOKEN:
-                element_type = "image_placeholder"
-                content = LATEX_PLACEHOLDER
-            elif content.lower().startswith("figure") or content.lower().startswith(
-                "fig."
-            ):
-                element_type = "figure_caption"
-            elif content.lower().startswith("table") or content.count("\t") > 2:
-                element_type = "table_content"
-
-            if PLACEHOLDER_TOKEN in content:
-                content = content.replace(PLACEHOLDER_TOKEN, "").strip()
-                element_type = "text"
-
-            blocks.append(
-                Block(
-                    page=i + 1,
-                    content=content,
-                    element_type=element_type,
-                )
-            )
-
-    sample_text = "\n".join(b.content or "" for b in blocks[:3])
-    detected = "en"
-
-    try:
-        from langdetect import detect  # type: ignore
-
-        if sample_text.strip():
-            detected = detect(sample_text)
-    except Exception:
-        detected = "en"
-
+    detected = _detect_language(blocks)
     logger.info(
         "analyze_pdf: finished (pages=%d, blocks=%d, detected_language=%s)",
         len(reader.pages),
         len(blocks),
         detected,
     )
-
     return blocks, detected
+
+
+def _language_name(code: Optional[str]) -> str:
+    if not code:
+        return "the source language"
+    language = LANGUAGES.get(code.lower())
+    return language.name if language else code
+
+
+def _task_description(element_type: str, source: str, target: str) -> str:
+    if element_type == "figure_caption":
+        return f"""\
+- This is a figure caption. Translate it from {source} to {target}.
+- Keep the leading label such as "Figure 1:" or "Fig. 3.2." exactly as it is and
+  translate only the descriptive text that follows."""
+    if element_type == "table_content":
+        return f"""\
+- This is table content, possibly with a title or caption. Translate it from {source} to {target}.
+- Keep the rows and columns exactly as they are and translate only the text in
+  headers, cells and notes."""
+    return f"""\
+- Translate the text from {source} to {target}.
+- The text was extracted from a PDF that may have two columns per page. Keep the
+  reading order and the structure of the original: titles, headings, abstract,
+  sections, subsections and paragraphs stay separate and in the same order.
+- Put every mathematical or physical equation on its own line.
+- Replace non-breaking and other special spaces with normal spaces, and use
+  correct spelling, including umlauts and accents.
+- Break up overlong lines so that nothing runs past the page margins.
+- Do not add comments before or after the translation.
+- Do not insert placeholders for graphics or images."""
+
+
+def _build_prompt(block: Block, source_language: Optional[str], target_language: str) -> str:
+    target = _language_name(target_language)
+    task = _task_description(block.element_type, _language_name(source_language), target)
+    return f"""You are a professional scientific translator.
+
+Task:
+{task}
+- Return only a LaTeX fragment, without Markdown fences or a document preamble.
+- Escape LaTeX special characters in prose. Use LaTeX, never Markdown, for tables.
+- Keep all LaTeX math segments exactly as they are.
+- Outside of math, write fluent, natural scientific {target}.
+
+Text to translate:
+\"\"\"
+{block.content}
+\"\"\"
+"""
+
+
+def _strip_code_fence(text: str) -> str:
+    match = _CODE_FENCE.match(text)
+    return match.group(1) if match else text
 
 
 def translate_blocks(
@@ -105,115 +147,51 @@ def translate_blocks(
     use_openai: bool,
     openai_api_key: Optional[str],
 ) -> List[Block]:
-    logger.info(
-        "translate_blocks: called (blocks=%d, source_language=%s, target_language=%s, use_openai=%s, api_key_present=%s)",
-        len(blocks),
-        source_language,
-        target_language,
-        use_openai,
-        bool(openai_api_key),
-    )
-
+    """Return the blocks with ``translated_latex`` filled in by OpenAI."""
     if not use_openai:
-        logger.warning(
-            "translate_blocks: OpenAI translation disabled (use_openai=%s, api_key_present=%s) – returning original blocks",
-            use_openai,
-            bool(openai_api_key),
-        )
+        logger.info("translate_blocks: translation disabled, returning original blocks")
         return blocks
     if not openai_api_key or not openai_api_key.strip():
         raise RuntimeError("An API key is required for translation.")
 
-    try:
-        from openai import OpenAI  # type: ignore
-    except Exception as exc:
-        logger.exception("translate_blocks: failed to import OpenAI client: %s", exc)
-        raise RuntimeError("The OpenAI client is not installed.") from exc
+    # Imported here so that the app starts quickly when translation is not used.
+    from openai import OpenAI
 
+    logger.info(
+        "translate_blocks: translating %d blocks from %s to %s",
+        len(blocks),
+        source_language,
+        target_language,
+    )
     client = OpenAI(api_key=openai_api_key)
     translated: List[Block] = []
 
     for idx, block in enumerate(blocks):
-        original_text = block.content or ""
-
-        if not original_text.strip():
+        content = block.content or ""
+        if not content.strip():
             translated.append(block)
             continue
-
         if block.element_type == "image_placeholder":
-            translated_block = block.model_copy(update={"translated_latex": original_text})
-            translated.append(translated_block)
+            translated.append(block.model_copy(update={"translated_latex": content}))
             continue
-
-        if block.element_type == "figure_caption":
-            task_description = f"""
-- This is a **Figure Caption**. Translate it from {source_language or "the source language"} to {target_language}.
-- **Preserve the leading text** like "Figure 1:" or "Fig. 3.2." exactly as it is, only translating the descriptive text that follows.
-- Preserve *all* original LaTeX math segments as they are.
-"""
-        elif block.element_type == "table_content":
-            task_description = f"""
-- This is **Table Content (potentially with a title/caption)**. Translate it from {source_language or "the source language"} to {target_language}.
-- **Strictly maintain the tabular structure and alignment** using Markdown, LaTeX, or other clear text formatting. Preserve row/column delineation.
-- Only translate the text within the table (headers, cells, notes).
-- Preserve *all* original LaTeX math segments as they are.
-"""
-        else:
-            task_description = f"""
-- Most publications have two text columns per page. read from left to right, put placeholders for image and graphics data.
-- Translate the text from {source_language or "the source language"} to {target_language}.
-- Translate Umlaute
-- Translate it in blocks, while every Abstract, Summary, Chapter and Subchapter is recognized and separated into Blocks.
-- Gebe dir verdammt noch mal Mühe, die Struktur und Ordnung des Originals aufrecht zu erhalten.
-- Write every mathematical equation or Physical equation or Expression in a new, seperate row.
-- Recognize it as equation for LaTeX, do *not* make changes in the equation or expression.
-- Texts got side margins. Respect those. Split up overfull columns into readable ones.
-- Sätze werden so getrennt, dass sie in die Formatierung des (Ursprungs-)Textes passen und nicht über Ränder hinaus schauen.
-- Es gilt die Rechtschreibung! Dort wo stumme Leerzeichen eingefügt sind, sind diese durch normale Leerzeichen zu ersetzen.
-- Die ursprüngliche formatierung und Textausrichtung ist Maßgebend für die Qualität der Ausgabe. Wenn du alles in einem Block runter schreibst sieht das fürchterlich aus.
-- Strictly preserve *all* formatting, paragraphs, headings, subheadings, titles, subtitles, sections, subsections.
-- Preserve *all* LaTeX math segments exactly as they are.
-- Do *not* comment at the beginning or end of a block.
-- DO NOT insert graphic or image placeholders; this is handled in the pre-processing stage.
-"""
-
-        prompt = f"""
-You are a professional scientific translator.
-
-Task:
-{task_description}
-- Return only a LaTeX fragment, without Markdown fences or a document preamble.
-- Escape LaTeX special characters in prose. Use LaTeX, never Markdown, for tables.
-- Do NOT change anything inside these math segments.
-- Outside of math, write fluent, natural {target_language} scientific language.
-
-Text to translate:
-\"\"\"
-{original_text}
-\"\"\"
-"""
 
         try:
             completion = client.chat.completions.create(
-                model="gpt-4.1",
-                messages=[{"role": "user", "content": prompt}],
+                model=OPENAI_MODEL,
+                messages=[{
+                    "role": "user",
+                    "content": _build_prompt(block, source_language, target_language),
+                }],
             )
-            out_text = completion.choices[0].message.content or ""
-            if not out_text.strip() or completion.choices[0].finish_reason != "stop":
+            choice = completion.choices[0]
+            out_text = _strip_code_fence(choice.message.content or "")
+            if not out_text.strip() or choice.finish_reason != "stop":
                 raise RuntimeError("The translation was empty or incomplete.")
-            logger.debug(
-                "translate_blocks: block %d on page %s translated (len_in=%d, len_out=%d)",
-                idx,
-                block.page,
-                len(original_text),
-                len(out_text),
-            )
         except Exception as exc:
             logger.exception(
-                "translate_blocks: OpenAI error while translating block %d on page %s: %s",
+                "translate_blocks: OpenAI error while translating block %d on page %s",
                 idx,
                 block.page,
-                exc,
             )
             msg = str(exc)
             if "insufficient_quota" in msg or "You exceeded your current quota" in msg:
@@ -226,9 +204,5 @@ Text to translate:
 
         translated.append(block.model_copy(update={"translated_latex": out_text}))
 
-    logger.info(
-        "translate_blocks: finished (input_blocks=%d, output_blocks=%d)",
-        len(blocks),
-        len(translated),
-    )
+    logger.info("translate_blocks: finished (blocks=%d)", len(translated))
     return translated

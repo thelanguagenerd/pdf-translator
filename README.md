@@ -64,8 +64,10 @@ If your execution environment blocks Node's child-process test isolation, use
 - Text extraction uses PyPDF2 and paragraph heuristics. OCR, original figures,
   reliable table reconstruction, multi-column reading order, and exact layout
   preservation are not implemented. Image references can create placeholders.
-- Raw PDF text is escaped for LaTeX. Model output is expected to be a LaTeX
-  fragment; unsupported characters or invalid model output can still fail compilation.
+- Raw PDF text is escaped for LaTeX, and common Greek letters, math symbols and
+  ligatures are converted. Other scripts (for example Cyrillic, or Chinese and
+  Japanese text with a non-CJK target language) and invalid model output still
+  fail compilation; the job message then quotes the first LaTeX error.
 - Jobs live in memory. Restarting the server loses job status; use one server
   worker. Uploads, LaTeX sources, and outputs remain in `data/jobs/` until removed.
 - This is a local, trusted-input tool, not a public or multi-user service. It has

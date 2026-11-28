@@ -3,10 +3,10 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Dict, Optional, List
+from typing import Dict, Optional
 from uuid import uuid4
 
-from .models import JobInfo, JobStatus, Block
+from .models import JobInfo, JobStatus
 
 logger = logging.getLogger("pdf_translator.jobs")
 
@@ -14,7 +14,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 JOBS_DIR = DATA_DIR / "jobs"
 
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 _jobs: Dict[str, JobInfo] = {}
@@ -67,17 +66,10 @@ def update_job(
     progress: Optional[int] = None,
     message: Optional[str] = None,
 ) -> JobInfo:
-    job = get_job(job_id)
-
-    data = job.model_dump()
-    if status is not None:
-        data["status"] = status
-    if progress is not None:
-        data["progress"] = progress
-    if message is not None:
-        data["message"] = message
-
-    updated = JobInfo(**data)
+    changes = {"status": status, "progress": progress, "message": message}
+    updated = get_job(job_id).model_copy(
+        update={key: value for key, value in changes.items() if value is not None}
+    )
     _save_job(updated)
 
     logger.info(
@@ -123,7 +115,7 @@ def run_job_in_background(
     logger.info("Job %s: background pipeline started", job_id)
 
     try:
-        from . import pdf_processing, latex_build
+        from . import latex_build, pdf_processing
 
         update_job(
             job_id,
@@ -147,12 +139,13 @@ def run_job_in_background(
             status=JobStatus.translating,
             progress=40,
             message=(
-                f"Translating from {detected_source_language or 'unknown'} "
-                f"to {target_language}…"
+                f"Translating from {detected_source_language} to {target_language}…"
+                if use_openai
+                else "Preparing text…"
             ),
         )
 
-        translated_blocks: List[Block] = pdf_processing.translate_blocks(
+        translated_blocks = pdf_processing.translate_blocks(
             blocks,
             source_language=detected_source_language,
             target_language=target_language,
@@ -160,18 +153,11 @@ def run_job_in_background(
             openai_api_key=openai_api_key,
         )
 
-        num_blocks = len(blocks)
-        num_translated = sum(
-            1
-            for b in translated_blocks
-            if (b.translated_latex or "").strip()
-            and (b.translated_latex != (b.content or ""))
-        )
         logger.info(
             "Job %s: translation step finished (blocks=%d, translated_blocks=%d)",
             job_id,
-            num_blocks,
-            num_translated,
+            len(blocks),
+            sum(1 for block in translated_blocks if block.translated_latex),
         )
 
         update_job(
@@ -184,7 +170,6 @@ def run_job_in_background(
         latex_build.build_and_compile(
             job_id=job_id,
             blocks=translated_blocks,
-            source_language=detected_source_language,
             target_language=target_language,
         )
         logger.info("Job %s: LaTeX build & pdflatex finished", job_id)

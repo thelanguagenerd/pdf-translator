@@ -3,84 +3,101 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import unicodedata
 from typing import List
 
-from .models import Block
 from .jobs import JOBS_DIR
+from .models import LANGUAGES, Block
 
 logger = logging.getLogger("pdf_translator.latex_build")
 
+_SPECIAL_CHARS = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+    '"': r"\textquotedbl{}",
+    # In T1 fonts << and >> are ligatures for guillemets.
+    "<": r"\textless{}",
+    ">": r"\textgreater{}",
+}
+
+_MATH_NAMES = {
+    "α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ε": "varepsilon",
+    "ζ": "zeta", "η": "eta", "θ": "theta", "ι": "iota", "κ": "kappa",
+    "λ": "lambda", "μ": "mu", "ν": "nu", "ξ": "xi", "π": "pi", "ρ": "rho",
+    "σ": "sigma", "ς": "varsigma", "τ": "tau", "υ": "upsilon", "φ": "varphi",
+    "χ": "chi", "ψ": "psi", "ω": "omega", "ϑ": "vartheta", "ϕ": "phi",
+    "ϵ": "epsilon",
+    "Γ": "Gamma", "Δ": "Delta", "Θ": "Theta", "Λ": "Lambda", "Ξ": "Xi",
+    "Π": "Pi", "Σ": "Sigma", "Υ": "Upsilon", "Φ": "Phi", "Ψ": "Psi",
+    "Ω": "Omega",
+    "≤": "leq", "≥": "geq", "≠": "neq", "≈": "approx", "≡": "equiv",
+    "∼": "sim", "∝": "propto", "∞": "infty", "∂": "partial", "∇": "nabla",
+    "∑": "sum", "∏": "prod", "∫": "int", "√": "surd", "∈": "in",
+    "∉": "notin", "⊂": "subset", "⊆": "subseteq", "∪": "cup", "∩": "cap",
+    "∀": "forall", "∃": "exists", "→": "rightarrow", "←": "leftarrow",
+    "↔": "leftrightarrow", "⇒": "Rightarrow", "⇐": "Leftarrow",
+    "⇔": "Leftrightarrow", "⋅": "cdot", "∙": "cdot", "∗": "ast",
+}
+
+# Characters that pdflatex with inputenc/T1 rejects, mapped to LaTeX that works
+# in both text and math mode.
+_UNICODE_REPLACEMENTS = {
+    **{char: rf"\ensuremath{{\{name}}}" for char, name in _MATH_NAMES.items()},
+    **{char: rf"\ensuremath{{_{digit}}}" for digit, char in enumerate("₀₁₂₃₄₅₆₇₈₉")},
+    **{char: rf"\ensuremath{{^{digit}}}" for digit, char in enumerate("⁰¹²³⁴⁵⁶⁷⁸⁹")},
+    "−": r"\ensuremath{-}",
+    "′": r"\ensuremath{'}",
+    "″": r"\ensuremath{''}",
+    "\ufffd": "?",
+}
+
+
+def _replace_unsupported_unicode(text: str) -> str:
+    parts: list[str] = []
+    for char in text:
+        if char in _UNICODE_REPLACEMENTS:
+            parts.append(_UNICODE_REPLACEMENTS[char])
+            continue
+        category = unicodedata.category(char)
+        if category == "Zs" and char != "\xa0":
+            parts.append(" ")
+        elif category in ("Cc", "Cf") and char not in "\n\t":
+            continue
+        elif category in ("Ll", "Lu") and ord(char) >= 0xFB00:
+            # Ligatures such as "ﬁ" and other presentation forms.
+            parts.append(unicodedata.normalize("NFKC", char))
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
 def sanitize_for_latex(text: str) -> str:
+    """Escape plain text so that LaTeX typesets it literally."""
     if not text:
         return ""
-
-    replacements = {
-        "−": "-",
-        "–": "-",
-        "—": "-",
-        "…": "...",
-        "Σ": r"\ensuremath{\Sigma}",
-        "\u202f": " ",
-        "\xa0": " ",
-        "\u2009": " ",      # thin space
-        "\u2003": " ",      # em space
-        "₀": r"$_0$",       # subscript zero
-        "≤": r"\ensuremath{\leq}",
-    }
-
-    replacements.update({
-        "\\": r"\textbackslash{}", "{": r"\{", "}": r"\}",
-        "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#",
-        "_": r"\_", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}",
-    })
-    return "".join(replacements.get(char, char) for char in text)
+    escaped = "".join(_SPECIAL_CHARS.get(char, char) for char in text)
+    return _replace_unsupported_unicode(escaped)
 
 
-def _babel_for_language(target_language: str) -> str:
-    if not target_language:
-        return "english"
-
-    lang = target_language.lower()
-
-    if lang.startswith("de"):
-        return "ngerman"
-    if lang.startswith("en"):
-        return "english"
-    if lang.startswith("fr"):
-        return "french"
-    if lang.startswith("es"):
-        return "spanish"
-    if lang.startswith("it"):
-        return "italian"
-
-    if lang.startswith("ja") or lang.startswith("jp"):
-        return "english"
-    if lang.startswith("zh") or lang.startswith("cn") or lang.startswith("ch"):
-        return "english"
-
-    return "english"
+def _language(target_language: str):
+    return LANGUAGES.get((target_language or "").lower(), LANGUAGES["en"])
 
 
-def _needs_cjk(target_language: str) -> tuple[bool, str]:
-    lang = (target_language or "").lower()
+def render_latex(job_id: str, blocks: List[Block], target_language: str = "de") -> str:
+    language = _language(target_language)
 
-    if lang.startswith("ja") or lang.startswith("jp"):
-        return True, "min"
-
-    if lang.startswith("zh") or lang.startswith("cn") or lang.startswith("ch"):
-        return True, "gbsn"
-
-    return False, ""
-
-
-def render_latex(
-    job_id: str,
-    blocks: List[Block],
-    target_language: str = "de",
-    source_language: str | None = None,
-) -> str:
-    babel_lang = _babel_for_language(target_language)
-    use_cjk, cjk_font = _needs_cjk(target_language)
+    # Spanish babel turns << >> and " into quoting commands; switch that off.
+    babel_options = language.babel
+    if language.babel == "spanish":
+        babel_options += ",es-noquoting,es-noshorthands"
 
     preamble = rf"""\documentclass[11pt]{{article}}
 \usepackage[utf8]{{inputenc}}
@@ -89,64 +106,43 @@ def render_latex(
 \usepackage{{amsmath,amssymb}}
 \usepackage{{geometry}}
 \geometry{{margin=2cm}}
-\usepackage[{babel_lang}]{{babel}}
+\usepackage[{babel_options}]{{babel}}
 \usepackage{{graphicx}}
 \usepackage{{booktabs}}
 \usepackage{{float}}
 \usepackage{{caption}}
-
 """
+    document_begin = "\\begin{document}\n"
+    document_end = "\\end{document}\n"
 
-    if use_cjk:
+    if language.babel == "ngerman":
+        # Otherwise babel reads "a as an umlaut and changes the text.
+        document_begin += '\\shorthandoff{"}\n'
+    if language.cjk_font:
         preamble += "\\usepackage{CJKutf8}\n"
-
-    if use_cjk:
-        document_begin = rf"""\begin{{document}}
-\begin{{CJK}}{{UTF8}}{{{cjk_font}}}
-"""
-        document_end = r"""\end{CJK}
-\end{document}
-"""
-    else:
-        document_begin = r"""\begin{document}
-"""
-        document_end = r"""\end{document}
-"""
+        document_begin += f"\\begin{{CJK}}{{UTF8}}{{{language.cjk_font}}}\n"
+        document_end = "\\end{CJK}\n" + document_end
 
     body_parts: list[str] = []
-
     for idx, block in enumerate(blocks):
-        raw_text = block.translated_latex or block.content or ""
-        safe_text = (raw_text if block.translated_latex or block.element_type == "image_placeholder"
-                     else sanitize_for_latex(raw_text))
-
-        used_translation = (
-            bool(block.translated_latex)
-            and (block.translated_latex != (block.content or ""))
-        )
-
-        block_header = (
-            f"% Block from page {block.page}, job {job_id}, index {idx}, "
-            f"used_translation={used_translation}, element_type={block.element_type}\n"
-        )
-
-        wrapped_text = safe_text
+        if block.translated_latex:
+            text = _replace_unsupported_unicode(block.translated_latex)
+        elif block.element_type == "image_placeholder":
+            text = block.content or ""
+        else:
+            text = sanitize_for_latex(block.content or "")
 
         if block.element_type == "figure_caption":
-            wrapped_text = (
-                f"\\begin{{figure}}[h!]\n\\centering\n"
-                f"\\caption{{{safe_text}}}\n\\end{{figure}}\n"
-            )
+            # The text already carries its own "Figure 1:" label.
+            text = f"\\begin{{figure}}[h!]\n\\centering\n\\caption*{{{text}}}\n\\end{{figure}}\n"
         elif block.element_type == "table_content":
-            wrapped_text = (
-                f"\\begin{{table}}[h!]\n\\centering\n{safe_text}\n\\end{{table}}\n"
-            )
-        elif block.element_type == "image_placeholder":
-            wrapped_text = safe_text
+            text = f"\\begin{{table}}[h!]\n\\centering\n{text}\n\\end{{table}}\n"
 
-        body_parts.append(block_header + wrapped_text + "\n")
-
-    body = "\n".join(body_parts)
+        header = (
+            f"% Block from page {block.page}, job {job_id}, index {idx}, "
+            f"translated={bool(block.translated_latex)}, element_type={block.element_type}\n"
+        )
+        body_parts.append(header + text + "\n")
 
     logger.info(
         "render_latex: built LaTeX for job %s (blocks=%d, target_language=%s)",
@@ -154,30 +150,22 @@ def render_latex(
         len(blocks),
         target_language,
     )
+    return preamble + "\n" + document_begin + "\n".join(body_parts) + document_end
 
-    return preamble + document_begin + body + document_end
+
+def _first_latex_error(output: bytes | None) -> str:
+    for line in (output or b"").decode("utf-8", errors="replace").splitlines():
+        if line.startswith("!"):
+            return line.lstrip("! ").strip()
+    return ""
 
 
-def build_and_compile(
-    job_id: str,
-    blocks: List[Block],
-    target_language: str = "de",
-    source_language: str | None = None,
-) -> None:
+def build_and_compile(job_id: str, blocks: List[Block], target_language: str = "de") -> None:
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    latex_source = render_latex(
-        job_id=job_id,
-        blocks=blocks,
-        target_language=target_language,
-        source_language=source_language,
-    )
-
     tex_path = job_dir / "main.tex"
-    with tex_path.open("w", encoding="utf-8") as f:
-        f.write(latex_source)
-
+    tex_path.write_text(render_latex(job_id, blocks, target_language), encoding="utf-8")
     logger.info("[latex_build] main.tex written to %s", tex_path)
 
     pdf_path = job_dir / "main.pdf"
@@ -185,16 +173,24 @@ def build_and_compile(
     cmd = ["pdflatex", "-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "main.tex"]
     env = dict(os.environ, openin_any="p", openout_any="p")
     try:
+        # Two passes so that references and floats settle.
         for _ in range(2):
             subprocess.run(cmd, cwd=job_dir, check=True, timeout=120,
                            capture_output=True, env=env)
-        if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
-            raise RuntimeError("LaTeX did not produce a PDF.")
-        logger.info("[latex_build] pdflatex finished successfully for job %s", job_id)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+    except FileNotFoundError as exc:
+        raise RuntimeError("pdflatex is not installed or is not on PATH.") from exc
+    except subprocess.TimeoutExpired as exc:
         pdf_path.unlink(missing_ok=True)
-        if isinstance(exc, FileNotFoundError):
-            raise RuntimeError("pdflatex is not installed or is not on PATH.") from exc
-        if isinstance(exc, subprocess.TimeoutExpired):
-            raise RuntimeError("LaTeX compilation timed out.") from exc
-        raise RuntimeError("LaTeX compilation failed. Check main.log in the job directory.") from exc
+        raise RuntimeError("LaTeX compilation timed out.") from exc
+    except subprocess.CalledProcessError as exc:
+        pdf_path.unlink(missing_ok=True)
+        detail = _first_latex_error(exc.stdout)
+        raise RuntimeError(
+            "LaTeX compilation failed"
+            + (f" ({detail})" if detail else "")
+            + ". Check main.log in the job directory."
+        ) from exc
+
+    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        raise RuntimeError("LaTeX did not produce a PDF.")
+    logger.info("[latex_build] pdflatex finished successfully for job %s", job_id)

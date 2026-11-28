@@ -16,7 +16,7 @@ from .jobs import (
     start_job_thread,
     update_job,
 )
-from .models import JobInfo, JobStatus
+from .models import LANGUAGES, JobInfo, JobStatus
 
 logger = logging.getLogger("pdf_translator.main")
 if not logging.getLogger().hasHandlers():
@@ -25,7 +25,7 @@ if not logging.getLogger().hasHandlers():
 app = FastAPI(title="PDF Translator")
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-SUPPORTED_LANGUAGES = {"de", "en", "fr", "es", "it", "ja", "cn", "zh"}
+SUPPORTED_LANGUAGES = frozenset(LANGUAGES)
 
 
 @app.get("/", include_in_schema=False)
@@ -77,10 +77,7 @@ async def upload_pdf(
         openai_api_key=openai_api_key,
     )
 
-    job_dir = JOBS_DIR / job.job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    pdf_path = job_dir / "original.pdf"
+    pdf_path = JOBS_DIR / job.job_id / "original.pdf"
     try:
         pdf_path.write_bytes(contents)
         start_job_thread(
@@ -114,13 +111,12 @@ async def download_result(job_id: UUID):
         raise HTTPException(status_code=404, detail="Job not found")
     if job.status != JobStatus.done:
         raise HTTPException(status_code=409, detail="Result is not ready.")
-    job_dir = JOBS_DIR / str(job_id)
-    pdf_path = job_dir / "main.pdf"
-    if not pdf_path.exists():
+    pdf_path = JOBS_DIR / str(job_id) / "main.pdf"
+    if not pdf_path.is_file():
         raise HTTPException(status_code=404, detail="Result PDF not found")
     logger.info("Serving result PDF for job %s from %s", job_id, pdf_path)
     return FileResponse(
         str(pdf_path),
         media_type="application/pdf",
-        filename="translated.pdf",
+        filename="translated.pdf" if job.use_openai else "rebuilt.pdf",
     )

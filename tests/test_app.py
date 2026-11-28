@@ -122,6 +122,12 @@ class AppTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     latex_build.build_and_compile('job', [])
 
+    def test_compiler_error_is_reported(self):
+        error = subprocess.CalledProcessError(1, 'pdflatex', output=b'x\n! Undefined control sequence.\n')
+        with patch.object(latex_build.subprocess, 'run', side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, 'Undefined control sequence'):
+                latex_build.build_and_compile('job', [])
+
     def test_success_requires_two_passes_and_a_pdf(self):
         def compiled(*args, **kwargs):
             (kwargs['cwd'] / 'main.pdf').write_bytes(b'%PDF-output')
@@ -166,6 +172,35 @@ class TranslationTests(unittest.TestCase):
         self.assertIn(r'50\% \& a\_b \#1 \$5 \{x\}', source)
         self.assertNotIn(r'\input{secret}', source)
         self.assertNotIn('CJKutf8', source)
+
+    def test_double_quotes_survive_german_babel(self):
+        source = latex_build.render_latex('job', [Block(page=1, content='"alpha" <<x>>')])
+        self.assertIn(r'\shorthandoff{"}', source)
+        self.assertIn(r'\textquotedbl{}alpha\textquotedbl{}', source)
+        self.assertNotIn('<<', source)
+
+    def test_unsupported_unicode_is_replaced(self):
+        source = latex_build.render_latex(
+            'job', [Block(page=1, content='o\ufb03ce \u03b1 \u2265 x\u2082 a\u200bb\x0c')], target_language='en')
+        self.assertIn(r'office \ensuremath{\alpha} \ensuremath{\geq} x\ensuremath{_2} ab', source)
+        translated = latex_build.render_latex(
+            'job', [Block(page=1, translated_latex='$x_1$ \u03b2')], target_language='es')
+        self.assertIn(r'$x_1$ \ensuremath{\beta}', translated)
+        self.assertIn('es-noquoting', translated)
+
+    def test_caption_keeps_its_own_label(self):
+        source = latex_build.render_latex(
+            'job', [Block(page=1, content='Figure 1: Result', element_type='figure_caption')])
+        self.assertIn(r'\caption*{Figure 1: Result}', source)
+
+    def test_code_fence_is_removed_from_translation(self):
+        blocks = self.translate([self.response('```latex\nErste\n```'), self.response('Zweite')])
+        self.assertEqual([b.translated_latex for b in blocks], ['Erste', 'Zweite'])
+
+    def test_prompt_names_the_languages(self):
+        prompt = pdf_processing._build_prompt(Block(page=1, content='Hello'), 'en', 'de')
+        self.assertIn('from English to German', prompt)
+        self.assertIn('Hello', prompt)
 
     def test_translated_math_is_preserved(self):
         math = r'$\Sigma x_i \leq 1$'

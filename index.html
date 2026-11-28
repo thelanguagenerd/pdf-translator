@@ -2,6 +2,7 @@
 <html lang="de">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PDF Translator</title>
 
   <style>
@@ -197,7 +198,6 @@
       background: #10b981;
     }
 
-    /* ▼▼ FOOTER – CREATIVE COMMONS ▼▼ */
     .footer-cc {
       position: fixed;
       bottom: 12px;
@@ -220,7 +220,6 @@
       font-size: 1rem;
       line-height: 1;
     }
-    /* ▲▲ FOOTER – CREATIVE COMMONS ▲▲ */
   </style>
 </head>
 
@@ -268,7 +267,7 @@
       </div>
     </div>
 
-    <button id="uploadBtn" class="btn">🡅 PDF hochladen &amp; übersetzen</button>
+    <button id="uploadBtn" class="btn">PDF hochladen &amp; übersetzen</button>
 
     <div class="status-row">
       <div id="spinner" class="spinner"></div>
@@ -278,15 +277,12 @@
     <div id="download" class="download-link"></div>
   </div>
 
-  <!-- ▼▼ Creative Commons Footer ▼▼ -->
   <div class="footer-cc">
     <span class="cc-icon">© CC</span>
     <span>2025 – Alle Rechte vorbehalten, nicht für kommerzielle Zwecke.</span>
   </div>
-  <!-- ▲▲ Creative Commons Footer ▲▲ -->
 
   <script>
-    /* Unverändertes JS */
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
     const uploadBtn = document.getElementById("uploadBtn");
@@ -302,7 +298,31 @@
         ? window.location.origin
         : "http://127.0.0.1:8000";
 
+    const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+    const UPLOAD_LABEL = uploadBtn.textContent;
+
     let selectedFile = null;
+
+    function selectFile(file) {
+      if (!file) return;
+      if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
+        alert("Bitte eine PDF-Datei auswählen.");
+        return;
+      }
+      selectedFile = file;
+      dropzone.querySelector("strong").textContent = file.name;
+    }
+
+    async function errorDetail(response) {
+      const text = await response.text();
+      try {
+        const detail = JSON.parse(text).detail;
+        if (typeof detail === "string") return detail;
+      } catch (err) {
+        // Not JSON: show the raw text.
+      }
+      return text;
+    }
 
     apiKeyInput.addEventListener("input", () => {
       useOpenAICheckbox.checked = apiKeyInput.value.trim().length > 0;
@@ -310,13 +330,7 @@
 
     dropzone.addEventListener("click", () => fileInput.click());
 
-    fileInput.addEventListener("change", (e) => {
-      const file = e.target.files[0];
-      if (file) {
-        selectedFile = file;
-        dropzone.querySelector("strong").textContent = file.name;
-      }
-    });
+    fileInput.addEventListener("change", (e) => selectFile(e.target.files[0]));
 
     dropzone.addEventListener("dragover", (e) => {
       e.preventDefault();
@@ -330,14 +344,7 @@
     dropzone.addEventListener("drop", (e) => {
       e.preventDefault();
       dropzone.classList.remove("dragover");
-
-      const file = e.dataTransfer.files[0];
-      if (file && file.type === "application/pdf") {
-        selectedFile = file;
-        dropzone.querySelector("strong").textContent = file.name;
-      } else {
-        alert("Bitte eine PDF-Datei ablegen.");
-      }
+      selectFile(e.dataTransfer.files[0]);
     });
 
     async function upload() {
@@ -352,7 +359,7 @@
         alert("Bitte einen API-Key für die Übersetzung eingeben.");
         return;
       }
-      if (selectedFile.size > 20 * 1024 * 1024) {
+      if (selectedFile.size > MAX_UPLOAD_BYTES) {
         alert("Die PDF darf höchstens 20 MiB groß sein.");
         return;
       }
@@ -365,7 +372,7 @@
       formData.append("openai_api_key", apiKey);
 
       uploadBtn.disabled = true;
-      uploadBtn.textContent = "⏳ Wird hochgeladen und vorbereitet …";
+      uploadBtn.textContent = "Wird hochgeladen und vorbereitet …";
       statusEl.textContent = "Upload läuft, Job wird gestartet …";
       spinnerEl.classList.add("visible");
       downloadEl.innerHTML = "";
@@ -377,8 +384,7 @@
         });
 
         if (!response.ok) {
-          const text = await response.text();
-          throw new Error("Serverfehler: " + text);
+          throw new Error("Serverfehler: " + (await errorDetail(response)));
         }
 
         const data = await response.json();
@@ -411,7 +417,7 @@
         statusEl.textContent = "Fehler: " + (err.message || err);
       } finally {
         uploadBtn.disabled = false;
-        uploadBtn.textContent = "🡅 PDF hochladen & übersetzen";
+        uploadBtn.textContent = UPLOAD_LABEL;
         spinnerEl.classList.remove("visible");
       }
     }
