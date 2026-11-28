@@ -47,10 +47,16 @@ _MATH_NAMES = {
     "⇔": "Leftrightarrow", "⋅": "cdot", "∙": "cdot", "∗": "ast",
 }
 
+def _math_symbol(latex: str, is_letter: bool = True) -> str:
+    symbol = rf"\ensuremath{{{latex}}}"
+    # Letters get a group so they stay one argument, as in "\hat x" or "x^a".
+    return f"{{{symbol}}}" if is_letter else symbol
+
+
 # Characters that pdflatex with inputenc/T1 rejects, mapped to LaTeX that works
 # in both text and math mode.
 _UNICODE_REPLACEMENTS = {
-    **{char: rf"\ensuremath{{\{name}}}" for char, name in _MATH_NAMES.items()},
+    **{char: _math_symbol(rf"\{name}", char.isalpha()) for char, name in _MATH_NAMES.items()},
     "−": r"\ensuremath{-}",
     "′": r"\ensuremath{'}",
     "″": r"\ensuremath{''}",
@@ -76,14 +82,14 @@ def _math_alphanumeric(char: str) -> str:
     """Keep the style of characters such as a bold math "v"."""
     base = unicodedata.normalize("NFKC", char)
     if base in _MATH_NAMES:
-        return rf"\ensuremath{{\{_MATH_NAMES[base]}}}"
+        return _math_symbol(rf"\{_MATH_NAMES[base]}")
     if not base.isascii():
         return base
     name = unicodedata.name(char, "")
     for keyword, command in _MATH_STYLES:
         if keyword in name and (base.isupper() or command not in ("mathbb", "mathcal")):
-            return rf"\ensuremath{{\{command}{{{base}}}}}"
-    return rf"\ensuremath{{{base}}}" if base.isalpha() else base
+            return _math_symbol(rf"\{command}{{{base}}}")
+    return _math_symbol(base) if base.isalpha() else base
 
 
 def _replace_unsupported_unicode(text: str) -> str:
